@@ -342,6 +342,13 @@ func TestRuntimeReplWithBundleBuiltWithV1Compatibility(t *testing.T) {
 	})
 }
 
+// TestRuntimeReplProcessWatchV1Compatible verifies that reloading watched files
+// honors the runtime's configured rego version (v0/v1 compatibility), surfacing
+// the expected parse errors. It drives the file watcher directly rather than
+// through StartREPL: the REPL reads os.Stdin via liner, which is non-interactive
+// (immediate EOF) under CI, so StartREPL runs its exit/teardown path and races the
+// asynchronous reload — a flake unrelated to the behavior under test. The reload
+// path and its parser options are identical regardless of how the runtime starts.
 func TestRuntimeReplProcessWatchV1Compatible(t *testing.T) {
 	tests := []struct {
 		note         string
@@ -349,7 +356,6 @@ func TestRuntimeReplProcessWatchV1Compatible(t *testing.T) {
 		v1Compatible bool
 		policy       string
 		expErrs      []string
-		expOutput    string
 	}{
 		{
 			note:         "v0, keywords not used",
@@ -436,8 +442,7 @@ p contains 1 if {
 
 	for _, tc := range tests {
 		t.Run(tc.note, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
+			ctx := t.Context()
 
 			test.WithTempFS(fs, func(rootDir string) {
 				// Prefix the directory intended to be watched with at least one
@@ -445,12 +450,8 @@ p contains 1 if {
 				// cannot always watch the tmp directory's parent.
 				rootDir = filepath.Join(rootDir, "test")
 
-				output := test.BlockingWriter{}
-
 				params := NewParams()
-				params.Output = &output
 				params.Paths = []string{rootDir}
-				params.Watch = true
 				params.V0Compatible = tc.v0Compatible
 				params.V1Compatible = tc.v1Compatible
 
@@ -459,41 +460,55 @@ p contains 1 if {
 					t.Fatal(err)
 				}
 
-				go func() { _ = rt.StartREPL(ctx) }()
-
-				if !test.Eventually(t, 5*time.Second, func() bool {
-					return strings.Contains(output.String(), "Run 'help' to see a list of commands and check for updates.")
-				}) {
-					t.Fatal("Timed out waiting for REPL to start")
+				// Capture each reload's error straight from the watcher callback —
+				// the same path StartREPL uses, minus the REPL's os.Stdin dependency.
+				reloads := make(chan error, 8)
+				if err := rt.startWatcher(ctx, params.Paths, func(_ time.Duration, err error) {
+					reloads <- err
+				}); err != nil {
+					t.Fatalf("Unexpected watcher init error: %v", err)
 				}
-				output.Reset()
 
-				// write new policy to disk, to trigger the watcher
+				// Write a policy to disk to trigger the watcher. On Linux a single
+				// write surfaces as create->write, so more than one reload may fire;
+				// drain until the expectation is met.
 				if err := os.WriteFile(path.Join(rootDir, "authz.rego"), []byte(tc.policy), 0o644); err != nil {
 					t.Fatal(err)
 				}
 
-				if tc.expErrs != nil {
-					if !test.Eventually(t, 5*time.Second, func() bool {
-						for _, expErr := range tc.expErrs {
-							if !strings.Contains(output.String(), expErr) {
-								return false
+				timeout := time.NewTimer(5 * time.Second)
+				defer timeout.Stop()
+
+				for {
+					select {
+					case reloadErr := <-reloads:
+						if tc.expErrs == nil {
+							if reloadErr == nil {
+								return // clean reload, as expected
 							}
+							// transient error (e.g. empty create event) — keep waiting
+						} else if reloadErr != nil && containsAll(reloadErr.Error(), tc.expErrs) {
+							return // saw the expected parse errors
 						}
-						return true
-					}) {
-						t.Fatalf("Expected error(s):\n\n%v\n\ngot output:\n\n%s", tc.expErrs, output.String())
-					}
-				} else {
-					if !test.Eventually(t, 5*time.Second, func() bool {
-						return strings.Contains(output.String(), "# reloaded files")
-					}) {
-						t.Fatal("Timed out waiting for watcher")
+					case <-timeout.C:
+						if tc.expErrs == nil {
+							t.Fatal("timed out waiting for a clean reload")
+						}
+						t.Fatalf("timed out waiting for error(s):\n\n%v", tc.expErrs)
 					}
 				}
 			})
 		})
 	}
+}
+
+func containsAll(s string, subs []string) bool {
+	for _, sub := range subs {
+		if !strings.Contains(s, sub) {
+			return false
+		}
+	}
+	return true
 }
 
 func TestRuntimeServerProcessWatchV1Compatible(t *testing.T) {
